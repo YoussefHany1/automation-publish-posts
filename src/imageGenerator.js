@@ -165,30 +165,45 @@ async function generateNewsImage({ imageUrl, titleText, articleLink }) {
     // ─── 1. Draw the news background image ──────────────────────────────────────────
     let bgLoaded = false;
     const bgCandidates = [];
-    if (imageUrl) bgCandidates.push(String(imageUrl).trim());
-    // Some CDNs block hotlinking; retry without query params if present.
-    if (imageUrl && String(imageUrl).includes("?")) bgCandidates.push(String(imageUrl).split("?")[0]);
+    const pushCandidate = (u) => {
+      const s = String(u || "").trim();
+      if (s && !bgCandidates.includes(s)) bgCandidates.push(s);
+    };
+
+    if (imageUrl) {
+      const raw = String(imageUrl).trim();
+      pushCandidate(raw);
+      // Some CDNs behave differently without query params.
+      if (raw.includes("?")) pushCandidate(raw.split("?")[0]);
+      // Public image proxy fallback for hotlink/403-protected images.
+      if (/^https?:\/\//i.test(raw)) {
+        pushCandidate(`https://wsrv.nl/?url=${encodeURIComponent(raw)}&n=-1`);
+      }
+    }
 
     for (const candidate of bgCandidates.filter(Boolean)) {
+      const isProxy = /^https:\/\/wsrv\.nl\/\?/i.test(candidate);
       try {
         const response = await axios.get(candidate, {
           responseType: "arraybuffer",
-          timeout: 15000,
+          timeout: 20000,
           proxy: false,
           maxRedirects: 5,
           headers: {
             "User-Agent":
               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            ...(articleLink ? { Referer: articleLink } : {}),
+            "Accept-Language": "en-US,en;q=0.9",
+            ...(!isProxy && articleLink ? { Referer: articleLink } : {}),
           },
         });
         const bgImg = await loadImage(Buffer.from(response.data));
         drawImageCover(ctx, bgImg, width, height);
         bgLoaded = true;
+        if (isProxy) logger.info("🖼️  Loaded news background via image proxy fallback");
         break;
       } catch (err) {
-        logger.warn(`⚠️ Failed to load the news image (${candidate.slice(0, 120)}): ${err.message}`);
+        logger.warn(`⚠️ Failed to load the news image (${candidate.slice(0, 140)}): ${err.message}`);
       }
     }
     if (imageUrl && !bgLoaded) {
