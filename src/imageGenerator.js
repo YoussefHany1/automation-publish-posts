@@ -151,10 +151,10 @@ function splitRuns(line) {
  * Generates a combined news image:
  * news background + gradient/logo (overlay) + styled Arabic headline
  *
- * @param {{ imageUrl: string, titleText: string }} params
+ * @param {{ imageUrl: string, titleText: string, articleLink?: string }} params
  * @returns {Promise<Buffer>} PNG image as a Buffer
  */
-async function generateNewsImage({ imageUrl, titleText }) {
+async function generateNewsImage({ imageUrl, titleText, articleLink }) {
   const width = 1080;
   const height = 1080;
   let canvas;
@@ -164,25 +164,35 @@ async function generateNewsImage({ imageUrl, titleText }) {
 
     // ─── 1. Draw the news background image ──────────────────────────────────────────
     let bgLoaded = false;
-    if (imageUrl) {
+    const bgCandidates = [];
+    if (imageUrl) bgCandidates.push(String(imageUrl).trim());
+    // Some CDNs block hotlinking; retry without query params if present.
+    if (imageUrl && String(imageUrl).includes("?")) bgCandidates.push(String(imageUrl).split("?")[0]);
+
+    for (const candidate of bgCandidates.filter(Boolean)) {
       try {
-        const response = await axios.get(imageUrl, {
+        const response = await axios.get(candidate, {
           responseType: "arraybuffer",
           timeout: 15000,
           proxy: false,
+          maxRedirects: 5,
           headers: {
             "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            ...(articleLink ? { Referer: articleLink } : {}),
           },
         });
         const bgImg = await loadImage(Buffer.from(response.data));
         drawImageCover(ctx, bgImg, width, height);
         bgLoaded = true;
+        break;
       } catch (err) {
-        logger.warn(
-          `⚠️ Failed to load the news image: ${err.message}; a default background will be used.`,
-        );
+        logger.warn(`⚠️ Failed to load the news image (${candidate.slice(0, 120)}): ${err.message}`);
       }
+    }
+    if (imageUrl && !bgLoaded) {
+      logger.warn("⚠️ Using default background because the news image could not be loaded.");
     }
 
     // Dark fallback background when no image is available

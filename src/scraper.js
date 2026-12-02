@@ -72,34 +72,117 @@ function cleanImageUrl(url) {
   return u || null;
 }
 
+function extractImageFromJinaMarkdown(md, articleUrl) {
+  const text = String(md || "");
+  if (!text || /Just a moment|Performing security verification|Enable JavaScript and cookies|CAPTCHA/i.test(text)) {
+    return null;
+  }
+  // Prefer OG/twitter-like image lines if present, otherwise first markdown image.
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const m = line.match(/^(?:og:image|twitter:image|image)\s*:\s*(https?:\/\/\S+)/i);
+    if (m) return cleanImageUrl(m[1]);
+  }
+  for (const line of lines) {
+    const m = line.match(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/i);
+    if (m) {
+      const url = cleanImageUrl(m[1]);
+      if (url && !/favicon|logo|icon|sprite|avatar/i.test(url)) return url;
+    }
+  }
+  return null;
+}
+
 // ─── fetchArticleDetails (HTML sites) ────────────────────
 async function fetchArticleDetails(articleUrl) {
-  try {
-    const { data } = await axios.get(articleUrl, {
-      headers: HEADERS,
+  const attempts = [
+    { headers: HEADERS, timeout: 10000 },
+    {
+      headers: {
+        ...HEADERS,
+        "User-Agent":
+          "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
       timeout: 10000,
-    });
-    const $ = cheerio.load(data);
+    },
+  ];
 
-    let image =
-      $('meta[property="og:image"]').attr("content") ||
-      $(".article-content img").first().attr("src") ||
-      $("article img").first().attr("src") ||
-      null;
+  let lastErr;
+  for (let i = 0; i < attempts.length; i++) {
+    try {
+      const { data } = await axios.get(articleUrl, {
+        ...attempts[i],
+        responseType: "text",
+      });
+      if (typeof data !== "string" || !data.trim()) throw new Error("Empty HTML response");
+      if (/Just a moment|Performing security verification|Enable JavaScript and cookies/i.test(data)) {
+        throw new Error("Cloudflare challenge page");
+      }
 
-    if (image && image.includes("?")) image = image.split("?")[0];
+      const $ = cheerio.load(data);
 
-    const summary =
-      $('meta[property="og:description"]').attr("content") ||
-      $('meta[name="description"]').attr("content") ||
-      $(".article-content p").first().text().trim() ||
-      "";
+      let image =
+        $('meta[property="og:image"]').attr("content") ||
+        $('meta[property="og:image:secure_url"]').attr("content") ||
+        $('meta[name="twitter:image"]').attr("content") ||
+        $('meta[name="twitter:image:src"]').attr("content") ||
+        $('meta[property="twitter:image"]').attr("content") ||
+        $('link[rel="image_src"]').attr("href") ||
+        $('meta[itemprop="image"]').attr("content") ||
+        $(".article-content img").first().attr("src") ||
+        $("article img").first().attr("src") ||
+        $("main img").first().attr("src") ||
+        null;
 
-    return { image, summary: summary.slice(0, 500) };
-  } catch (err) {
-    logger.warn(`⚠️  Failed to fetch details: ${articleUrl} — ${err.message}`);
-    return { image: null, summary: "" };
+      if (image) {
+        image = String(image).trim();
+        if (image.startsWith("//")) image = `https:${image}`;
+        try {
+          image = new URL(image, articleUrl).toString();
+        } catch {}
+        image = cleanImageUrl(image);
+      }
+
+      const summary =
+        $('meta[property="og:description"]').attr("content") ||
+        $('meta[name="twitter:description"]').attr("content") ||
+        $('meta[name="description"]').attr("content") ||
+        $(".article-content p").first().text().trim() ||
+        $("article p").first().text().trim() ||
+        $("main p").first().text().trim() ||
+        "";
+
+      return { image: image || null, summary: String(summary).trim().slice(0, 500) };
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts.length - 1) {
+        logger.debug(`Detail fetch attempt ${i + 1} failed for ${articleUrl}: ${err.message}`);
+      }
+    }
   }
+
+  // Last-resort fallback: Jina reader (works for some sites; may also be blocked by Cloudflare)
+  try {
+    const jinaUrl = `https://r.jina.ai/http://${String(articleUrl).replace(/^https?:\/\//i, "")}`;
+    const { data } = await axios.get(jinaUrl, {
+      timeout: 20000,
+      headers: { Accept: "text/plain,*/*", "User-Agent": HEADERS["User-Agent"] },
+      responseType: "text",
+    });
+    const image = extractImageFromJinaMarkdown(data, articleUrl);
+    const summaryMatch = String(data || "").match(/(?:^|\n)(?:Description|Summary)\s*:\s*(.+)/i);
+    const summary = summaryMatch ? summaryMatch[1].trim().slice(0, 500) : "";
+    if (image || summary) {
+      logger.debug(`Fetched article details via Jina fallback for ${articleUrl}`);
+      return { image: image || null, summary };
+    }
+  } catch (err) {
+    logger.debug(`Jina fallback failed for ${articleUrl}: ${err.message}`);
+  }
+
+  logger.warn(`⚠️  Failed to fetch details: ${articleUrl} — ${lastErr?.message || "unknown error"}`);
+  return { image: null, summary: "" };
 }
 
 // ─── HTML scraping (original Destructoid selectors) ──────

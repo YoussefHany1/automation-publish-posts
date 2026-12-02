@@ -3,7 +3,7 @@
  */
 
 const cron = require("node-cron");
-const { scrapeLatestNews, enrichArticles } = require("./src/scraper");
+const { scrapeLatestNews, enrichArticles, fetchArticleDetails } = require("./src/scraper");
 const { generateContent } = require("./src/ai");
 const { generateNewsImage } = require("./src/imageGenerator");
 const { publishToFacebook } = require("./src/facebook");
@@ -173,7 +173,8 @@ async function resolveInstagramExtraImageUrl() {
  * @returns {Promise<{ successCount: number, attempted: boolean }>}
  */
 async function processArticle(article, enabledPlatforms) {
-  const { title, summary, link, image } = article;
+  const { title, summary, link } = article;
+  let { image } = article;
   const { status, pending } = await getPendingPlatforms(link, enabledPlatforms);
 
   if (pending.length === 0) {
@@ -201,6 +202,21 @@ async function processArticle(article, enabledPlatforms) {
     }
   }
 
+  // Last-resort: if image is missing, try fetching article details once more.
+  if (!image) {
+    try {
+      const details = await fetchArticleDetails(link);
+      if (details?.image) {
+        image = details.image;
+        logger.info(`🖼️  Recovered article image from detail fetch: ${image.slice(0, 100)}`);
+      } else {
+        logger.warn(`⚠️  No news image found for article; branded image will use default background: ${link}`);
+      }
+    } catch (err) {
+      logger.warn(`⚠️  Last-resort image fetch failed: ${err.message}`);
+    }
+  }
+
   // Generate images/upload only for platforms with content
   let fbImageBuffer = null;
   let igImageUrl = null;
@@ -209,7 +225,7 @@ async function processArticle(article, enabledPlatforms) {
   if (pending.includes("facebook") && contentByPlatform.facebook) {
     const fbHeadline = (contentByPlatform.facebook.headline || title || "").trim();
     try {
-      fbImageBuffer = await generateNewsImage({ imageUrl: image, titleText: fbHeadline });
+      fbImageBuffer = await generateNewsImage({ imageUrl: image, titleText: fbHeadline, articleLink: link });
       logger.info("🎨 Facebook image generated");
     } catch (err) {
       logger.warn(`⚠️  Failed to generate Facebook image: ${err.message}`);
@@ -219,7 +235,7 @@ async function processArticle(article, enabledPlatforms) {
   if (pending.includes("instagram") && contentByPlatform.instagram) {
     const igHeadline = (contentByPlatform.instagram.headline || title || "").trim();
     try {
-      const igBuffer = await generateNewsImage({ imageUrl: image, titleText: igHeadline });
+      const igBuffer = await generateNewsImage({ imageUrl: image, titleText: igHeadline, articleLink: link });
       logger.info("🎨 Instagram image generated");
       const uploaded = await uploadImageBuffer(igBuffer, { articleUrl: link, platform: "instagram" });
       igImageUrl = uploaded.secureUrl;
