@@ -22,20 +22,30 @@ const OVERLAY_PATH = path.join(__dirname, "..", "assets", "logos png.png");
  * Draws an image in cover mode (fill frame without stretching)
  */
 function drawImageCover(ctx, img, targetWidth, targetHeight) {
-  const imgRatio = img.width / img.height;
+  const imgWidth = Number(img?.width) || 0;
+  const imgHeight = Number(img?.height) || 0;
+  if (imgWidth <= 0 || imgHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+    throw new Error(`Invalid image dimensions (${imgWidth}x${imgHeight})`);
+  }
+
+  const imgRatio = imgWidth / imgHeight;
   const targetRatio = targetWidth / targetHeight;
   let drawWidth, drawHeight, offsetX, offsetY;
 
   if (imgRatio > targetRatio) {
     drawHeight = targetHeight;
-    drawWidth = img.width * (targetHeight / img.height);
+    drawWidth = imgWidth * (targetHeight / imgHeight);
     offsetX = (targetWidth - drawWidth) / 2;
     offsetY = 0;
   } else {
     drawWidth = targetWidth;
-    drawHeight = img.height * (targetWidth / img.width);
+    drawHeight = imgHeight * (targetWidth / imgWidth);
     offsetX = 0;
     offsetY = (targetHeight - drawHeight) / 2;
+  }
+
+  if (![drawWidth, drawHeight, offsetX, offsetY].every(Number.isFinite)) {
+    throw new Error("Computed non-finite draw dimensions for background image");
   }
 
   ctx.drawImage(img, offsetX, offsetY, drawWidth, drawHeight);
@@ -162,7 +172,14 @@ async function generateNewsImage({ imageUrl, titleText, articleLink }) {
     canvas = createCanvas(width, height);
     const ctx = canvas.getContext("2d");
 
-    // ─── 1. Draw the news background image ──────────────────────────────────────────
+    // ─── 1. Draw base background (always) + news image on top ───────────────────────
+    // Always paint a base gradient first so the post never ends up with a blank/transparent background.
+    const bgGrad = ctx.createLinearGradient(0, 0, width, height);
+    bgGrad.addColorStop(0, "#0f172a");
+    bgGrad.addColorStop(1, "#1e293b");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, width, height);
+
     let bgLoaded = false;
     const bgCandidates = [];
     const pushCandidate = (u) => {
@@ -197,7 +214,26 @@ async function generateNewsImage({ imageUrl, titleText, articleLink }) {
             ...(!isProxy && articleLink ? { Referer: articleLink } : {}),
           },
         });
-        const bgImg = await loadImage(Buffer.from(response.data));
+
+        const contentType = String(response.headers?.["content-type"] || "").toLowerCase();
+        const buf = Buffer.from(response.data);
+        if (!buf.length) throw new Error("empty image response");
+        if (contentType.includes("text/html") || contentType.includes("application/json")) {
+          throw new Error(`unexpected content-type: ${contentType}`);
+        }
+        // Guard against HTML/error pages served with ambiguous content types.
+        const head = buf.slice(0, 256).toString("utf8").trim().toLowerCase();
+        if (head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith("<head")) {
+          throw new Error("received HTML instead of an image");
+        }
+
+        const bgImg = await loadImage(buf);
+        const imgW = Number(bgImg?.width) || 0;
+        const imgH = Number(bgImg?.height) || 0;
+        if (imgW < 50 || imgH < 50) {
+          throw new Error(`image too small or invalid (${imgW}x${imgH})`);
+        }
+
         drawImageCover(ctx, bgImg, width, height);
         bgLoaded = true;
         if (isProxy) logger.info("🖼️  Loaded news background via image proxy fallback");
@@ -208,15 +244,6 @@ async function generateNewsImage({ imageUrl, titleText, articleLink }) {
     }
     if (imageUrl && !bgLoaded) {
       logger.warn("⚠️ Using default background because the news image could not be loaded.");
-    }
-
-    // Dark fallback background when no image is available
-    if (!bgLoaded) {
-      const bgGrad = ctx.createLinearGradient(0, 0, width, height);
-      bgGrad.addColorStop(0, "#0f172a");
-      bgGrad.addColorStop(1, "#1e293b");
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, width, height);
     }
 
     // ─── 2. Draw the gradient and logo (Overlay) layer ──────────────────────────────
